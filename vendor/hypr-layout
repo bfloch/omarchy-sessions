@@ -703,6 +703,10 @@ def cmd_save(args):
             "group": gkey,
             "group_index": gindex,
             "group_active": gactive,
+            # omarchy-sessions: lets the plugin look at the window's process
+            # (terminal, tmux client, Firefox profile); it drops both again.
+            "pid": c.get("pid", 0),
+            "address": c.get("address"),
         })
 
     layout = {

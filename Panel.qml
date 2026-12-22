@@ -6,13 +6,17 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Named Hyprland sessions. The bar icon opens a small panel: a Save Session
-// button on top (it turns into a name field), and every saved session below as
-// a card with its name and the icons of its apps. Clicking a card restores
-// that session; the ✕ in its corner deletes it after a second click. All the work happens in bin/omarchy-sessions, which wraps the
-// vendored hypr-layout; this file only draws and calls it with argv (no shell).
+// button on top (it turns into a name field with the save options below it),
+// and every saved session below as a card with its name and the icons of its
+// apps. Clicking a card restores that session; when a session of all
+// workspaces finds them busy, the panel asks whether to close what is there,
+// move the session to free workspaces, or cancel. The ✕ in a card's corner
+// deletes it after a second click. All the work happens in bin/omarchy-sessions,
+// which wraps the vendored hypr-layout; this file only draws and calls it with
+// argv (no shell).
 Panel {
   id: root
-  moduleName: "io.github.csnasci.sessions"
+  moduleName: "stateoff.sessions"
   ipcTarget: "omarchy-sessions"
   manageIpc: false  // own ShellIpc below adds save/restore/delete to open/close/toggle
 
@@ -33,6 +37,15 @@ Panel {
   property int restoreTotal: 0
   readonly property color accent: Commons.Color.accent
   property var alreadyOpen: []         // [{ ws, name }] apps that allow one window, open elsewhere
+
+  // Save options, as bin/omarchy-sessions names them; the CLI remembers the
+  // last choice and `list --json` hands it back as the defaults.
+  readonly property var optionKeys: ["all_workspaces", "launch_args", "no_desktop_apps", "firefox_tabs", "tmux"]
+  property var saveOptions: ({})
+  property var saveWarnings: []
+  // A restore that found its workspaces busy: which session, which workspaces.
+  property string conflictName: ""
+  property string conflictWorkspaces: ""
 
   // The ring ends in the theme's own green / yellow / red (colors.toml has
   // them; Commons.Color does not expose them), then fades out.
@@ -120,13 +133,27 @@ Panel {
     name = String(name).trim()
     if (!isValidName(name) || saveProc.running) return
     busyName = name
-    saveProc.command = [tool, "save", name]
+    saveWarnings = []
+    var cmd = [tool, "save", name]
+    optionKeys.forEach(function(key) {
+      if (saveOptions[key]) cmd.push("--" + key.replace(/_/g, "-"))
+    })
+    saveProc.command = cmd
     saveProc.running = true
     stopNaming()
   }
 
-  function restore(name) {
+  function toggleOption(key) {
+    var next = Object.assign({}, saveOptions)
+    next[key] = !next[key]
+    saveOptions = next
+    Qt.callLater(function() { nameField.forceActiveFocus() })
+  }
+
+  function restore(name, onConflict) {
     if (restoreProc.running) return
+    conflictName = ""
+    conflictWorkspaces = ""
     pendingDelete = ""
     busyName = name
     finishAnim.stop()
@@ -137,7 +164,8 @@ Panel {
     restoreTotal = 0
     alreadyOpen = []
     restoreProc.output = ""
-    restoreProc.command = [tool, "restore", name]
+    restoreProc.command = onConflict ? [tool, "restore", name, "--on-conflict", onConflict]
+                                     : [tool, "restore", name]
     restoreProc.running = true
     close()
   }
@@ -182,6 +210,7 @@ Panel {
     } else {
       naming = false
       pendingDelete = ""
+      conflictName = ""
     }
   }
 
@@ -194,6 +223,7 @@ Panel {
     function open(): void { root.open() }
     function close(): void { root.close() }
     function toggle(): void { root.toggle() }
+    function saveDialog(): void { root.open(); root.startNaming() }
     function list(): string { return root.sessionNames.join("\n") }
     function save(name: string): string {
       if (!root.isValidName(name)) return "invalid name"
@@ -226,6 +256,14 @@ Panel {
       onStreamFinished: {
         var parsed = []
         try { parsed = JSON.parse(String(text || "[]")) } catch (e) { parsed = [] }
+        if (parsed && !Array.isArray(parsed)) {
+          if (parsed.defaults && !root.naming) {
+            var opts = {}
+            root.optionKeys.forEach(function(key) { opts[key] = parsed.defaults[key] === true })
+            root.saveOptions = opts
+          }
+          parsed = parsed.sessions
+        }
         root.sessions = (Array.isArray(parsed) ? parsed : [])
           .filter(function(s) { return s && root.isValidName(s.name) })
           .map(function(s) {
@@ -238,9 +276,17 @@ Panel {
 
   Process {
     id: saveProc
+    // "warning <what>" lines: something optional (tmux, Firefox tabs) was not saved.
+    stdout: SplitParser {
+      onRead: function(line) {
+        var m = String(line).match(/^warning (.{1,200})$/)
+        if (m) root.saveWarnings = root.saveWarnings.concat([m[1]])
+      }
+    }
     onExited: function(exitCode) {
-      root.notify(exitCode === 0 ? strings.t("notify.saved").arg(root.busyName)
-                                 : strings.t("notify.saveFailed").arg(root.busyName))
+      var text = exitCode === 0 ? strings.t("notify.saved").arg(root.busyName)
+                                : strings.t("notify.saveFailed").arg(root.busyName)
+      root.notify(root.saveWarnings.length ? text + "\n" + root.saveWarnings.join("\n") : text)
       root.busyName = ""
       root.refresh()
     }
@@ -255,7 +301,10 @@ Panel {
       onRead: function(line) {
         var m = String(line).match(/^progress ([0-9.]+) (\d+)\/(\d+)$/)
         var a = String(line).match(/^already-open ([^\t]{1,40})\t(.{1,80})$/)
-        if (m) {
+        var c = String(line).match(/^conflict ([0-9,]{1,80})$/)
+        if (c) {
+          root.conflictWorkspaces = c[1].split(",").join(", ")
+        } else if (m) {
           root.restoreProgress = Math.max(root.restoreProgress, Math.min(1, parseFloat(m[1])))
           root.restoreDone = parseInt(m[2])
           root.restoreTotal = parseInt(m[3])
@@ -269,6 +318,14 @@ Panel {
     onExited: function(exitCode) {
       var name = root.busyName
       root.busyName = ""
+      // Exit 3: the session's workspaces are busy. Nothing was done; ask.
+      if (exitCode === 3 && root.conflictWorkspaces !== "") {
+        finishAnim.stop()
+        root.restoreProgress = -1
+        root.conflictName = name
+        root.open()
+        return
+      }
       // The script ends with "N/M windows placed on workspace W".
       var m = restoreProc.output.match(/(\d+)\/(\d+) windows placed/)
       var extra = root.alreadyOpen.map(function(o) {
@@ -368,6 +425,50 @@ Panel {
         width: parent.width
         spacing: Style.space(10)
 
+        // A restore of all workspaces found some of them busy.
+        Column {
+          visible: root.conflictName !== ""
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: strings.t("conflict.text").replace("%1", root.conflictName).replace("%2", root.conflictWorkspaces)
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Row {
+            spacing: Style.space(6)
+            Button {
+              text: strings.t("conflict.close")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              bordered: true
+              onClicked: root.restore(root.conflictName, "close")
+            }
+            Button {
+              text: strings.t("conflict.shift")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              bordered: true
+              onClicked: root.restore(root.conflictName, "shift")
+            }
+            Button {
+              text: strings.t("conflict.cancel")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.conflictName = ""
+            }
+          }
+        }
+
         // Save Session, centered on top. While naming it becomes the name
         // field (Enter saves, Esc backs out). The cards below need no title.
         Button {
@@ -415,6 +516,37 @@ Panel {
             color: !root.isValidName(typed) ? root.urgent : root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
+          }
+
+          // What else the session keeps; the last choice comes back next time.
+          Repeater {
+            model: root.optionKeys
+
+            Toggle {
+              required property string modelData
+              width: parent.width
+              label: strings.t("option." + modelData)
+              description: strings.t("option." + modelData + ".hint")
+              checked: root.saveOptions[modelData] === true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              titleSize: Style.font.bodySmall
+              onClicked: root.toggleOption(modelData)
+            }
+          }
+
+          Button {
+            width: parent.width
+            text: strings.t("saveNamed")
+            iconText: "󰆓"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            iconSize: Style.font.body
+            verticalPadding: Style.space(5)
+            bordered: true
+            enabled: root.isValidName(nameField.text.trim()) && !saveProc.running
+            onClicked: root.save(nameField.text)
           }
         }
 

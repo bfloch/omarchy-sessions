@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "id": "io.github.csnasci.sessions",
+  "id": "stateoff.sessions",
   "name": "Sessions",
-  "version": "1.0.6",
-  "author": "csnasci",
+  "version": "1.0.6-stateoff.1",
+  "author": "stateoff (fork of csnasci/omarchy-sessions)",
   "license": "MIT",
-  "homepage": "https://github.com/csnasci/omarchy-sessions",
-  "description": "Get back to work, to your games or to your daily routine in one click. Set up a workspace the way you like it, save it as a session, and Sessions reopens the same apps, at the same size and in the same position, every time.",
+  "homepage": "https://github.com/bfloch/omarchy-sessions",
+  "description": "Fork of csnasci's Sessions: save your workspaces as a session and reopen them in one click, optionally all workspaces, with launch arguments, apps without a launcher, Firefox tabs and tmux sessions (with nvim).",
   "kinds": [
     "bar-widget"
   ],

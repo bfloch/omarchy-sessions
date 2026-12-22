@@ -14,5 +14,20 @@
   "confirmShort": "Delete?",
   "moreApps": "+%1",
   "restoringTip": "Restoring %1… %2 of %3 apps",
-  "notify.alreadyOpen": "%1 was already open on workspace %2"
+  "notify.alreadyOpen": "%1 was already open on workspace %2",
+  "saveNamed": "Save",
+  "option.all_workspaces": "All workspaces",
+  "option.all_workspaces.hint": "Every workspace, restored onto the same numbers",
+  "option.launch_args": "Launch arguments",
+  "option.launch_args.hint": "Reopen apps with the command line they were started with, terminals in their folder",
+  "option.no_desktop_apps": "Apps without a launcher",
+  "option.no_desktop_apps.hint": "Also reopen apps that have no .desktop entry, from their command line",
+  "option.firefox_tabs": "Firefox tabs",
+  "option.firefox_tabs.hint": "Firefox windows with all their tabs and history",
+  "option.tmux": "tmux sessions",
+  "option.tmux.hint": "tmux sessions with their panes and nvim; terminals reattach",
+  "conflict.text": "\"%1\" uses workspaces %2, which already have windows.",
+  "conflict.close": "Close them",
+  "conflict.shift": "Use free ones",
+  "conflict.cancel": "Cancel"
 }

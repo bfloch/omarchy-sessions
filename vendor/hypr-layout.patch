@@ -94,3 +94,16 @@
          # Only a run that changes something logs; `show` and `layouts` must not
          # push the trace of the replay you are trying to read out of the way.
          log_open()
+--- a/hypr-layout (omarchy-sessions 1.0.6)
++++ b/hypr-layout (stateoff.sessions fork)
+@@ -703,6 +703,10 @@ def cmd_save(args):
+             "group": gkey,
+             "group_index": gindex,
+             "group_active": gactive,
++            # omarchy-sessions: lets the plugin look at the window's process
++            # (terminal, tmux client, Firefox profile); it drops both again.
++            "pid": c.get("pid", 0),
++            "address": c.get("address"),
+         })
+ 
+     layout = {

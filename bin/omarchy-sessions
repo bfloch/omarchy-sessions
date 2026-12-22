@@ -1,19 +1,29 @@
 #!/usr/bin/env -S python3 -I
-"""omarchy-sessions: named Hyprland sessions, one workspace each.
+"""omarchy-sessions: named Hyprland sessions.
 
-  omarchy-sessions list [--json]    saved session names (--json: with their apps)
-  omarchy-sessions save <name>      save the windows of the current workspace
-  omarchy-sessions restore <name>   open them on this workspace (or the first empty one)
-  omarchy-sessions delete <name>    remove a saved session
+  omarchy-sessions list [--json]                 saved sessions (--json: with apps and options)
+  omarchy-sessions save <name> [options]         save the current workspace (or all of them)
+  omarchy-sessions restore <name> [--on-conflict close|shift|cancel]
+  omarchy-sessions delete <name>                 remove a saved session
 
-A session is the windows of ONE workspace. Restoring launches each app the
-way Omarchy's launcher does (its .desktop entry through uwsm-app), waits for
-the real windows (splash screens come and go, some apps rename their window),
-gathers them on the target workspace, and then lets the vendored hypr-layout
-rebuild the arrangement. Windows already open elsewhere are never touched.
+Save options (all off by default; the panel remembers the last choice):
+  --all-workspaces   every workspace, restored onto the same numbers
+  --launch-args      relaunch apps with the command line they were started with
+                     (and terminals in their shell's folder)
+  --no-desktop-apps  also relaunch apps that have no .desktop entry, from their
+                     command line
+  --firefox-tabs     keep Firefox's windows with all their tabs
+  --tmux             keep the tmux sessions shown in terminals (all of them with
+                     --all-workspaces), with the nvim sessions inside, through
+                     tmux-resurrect; terminals reattach to them
 
-Sessions live in ${XDG_DATA_HOME:-~/.local/share}/omarchy-sessions/<name>.json;
-logs of the last 30 runs in ${XDG_STATE_HOME:-~/.local/state}/omarchy-sessions/logs.
+A restore of an --all-workspaces session whose workspaces already have windows
+prints "conflict <ws,...>" and exits 3 unless --on-conflict says what to do:
+close those windows, shift the session to free workspaces, or cancel.
+
+Sessions live in ${XDG_DATA_HOME:-~/.local/share}/omarchy-sessions/<name>.json
+(plus <name>.d/ for tmux and nvim); logs of the last 30 runs in
+${XDG_STATE_HOME:-~/.local/state}/omarchy-sessions/logs.
 """
 import contextlib
 import fcntl
@@ -21,6 +31,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,16 +39,30 @@ import time
 from collections import Counter
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(HERE, "lib"))   # -I left the script's folder out on purpose
+
+import firefox  # noqa: E402
+import procs  # noqa: E402
+import tmux  # noqa: E402
+
 HYPR_LAYOUT = os.path.join(HERE, "vendor", "hypr-layout")
 DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
                     "omarchy-sessions")
-LOGS = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-                    "omarchy-sessions", "logs")
-FORMAT = 2               # sessions saved before this (whole desktop) are refused
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                     "omarchy-sessions")
+LOGS = os.path.join(STATE, "logs")
+OPTIONS_FILE = os.path.join(STATE, "save-options.json")
+FORMATS = (2, 3)         # 2: one workspace, .desktop launches only; 3: with options
+FORMAT = 3
 WAIT_LIMIT = 25.0        # seconds to wait for every app's window
 QUIET = 6.0              # ...but give up sooner once nothing new appears this long
 SETTLE = 1.5             # the set of new windows must hold still this long
+CLOSE_WAIT = 10.0        # seconds for windows to close on --on-conflict close
 KEEP_LOGS = 30
+OPTIONS = ("all_workspaces", "launch_args", "no_desktop_apps", "firefox_tabs", "tmux")
+# Workspaces a save never reads and a restore never touches, e.g. "1,2".
+IGNORED = {int(w) for w in re.findall(r"\d+", os.environ.get("OMARCHY_SESSIONS_IGNORE_WORKSPACES", ""))}
+HOME = os.path.expanduser("~")
 
 LOG = []
 
@@ -242,25 +267,47 @@ def desktop_for(cls, index):
     return None
 
 
+
 # ---------------------------------------------------------------- launching
 #
-# Apps are only ever started through an installed .desktop entry, with that
-# entry's own Exec line. hypr-layout's snapshot also records each window's
-# command line from /proc/<pid>/cmdline, but that text is under the app's
-# control (a process can rewrite its argv), and so is the window class. No
-# check on the process (namespaces, root, LSM labels...) proves it is not
-# confined by Landlock, seccomp, AppArmor or the like, so replaying that
-# command could run an app-chosen program outside the app's confinement.
-# The snapshot's command line and working directory are therefore dropped at
-# save time and never reach a launcher: an app without a .desktop entry is
-# not relaunched.
+# By default apps are only ever started through an installed .desktop entry,
+# with that entry's own Exec line: the command line of a process is under the
+# app's control (a process can rewrite its argv), so replaying it could run an
+# app-chosen program outside the app's confinement.
+#
+# Saving with --launch-args or --no-desktop-apps is the user's explicit opt-in
+# to that: only then is the command line (and working directory) recorded, and
+# only entries saved that way ("launch": "cmd") are relaunched from it. Every
+# other entry keeps the .desktop-only behaviour, and sessions saved without
+# those options hold no command lines at all.
 
 PROCESS_FIELDS = ("cmd", "cwd", "cmd_trusted")
+OWN_FIELDS = ("pid", "address", "launch", "terminal", "firefox_window", "target")
 
 
 def strip_process_fields(entry):
     """The entry without anything read from the app's process."""
     return {k: v for k, v in entry.items() if k not in PROCESS_FIELDS}
+
+
+def layout_entry(entry, ws):
+    """What hypr-layout gets to arrange: geometry only."""
+    return {k: v for k, v in entry.items()
+            if k not in PROCESS_FIELDS and k not in OWN_FIELDS} | {"workspace": str(ws)}
+
+
+def terminal_info(pid, tmux_clients):
+    """For a terminal window: the tmux session it shows and its shell's folder."""
+    info = {}
+    for child in procs.children(pid):
+        if child in tmux_clients:
+            info["tmux_session"] = tmux_clients[child]
+        if procs.comm(child) in procs.SHELLS:
+            info.setdefault("cwd", procs.cwd(child))
+            for grandchild in procs.children(child):
+                if grandchild in tmux_clients:
+                    info["tmux_session"] = tmux_clients[grandchild]
+    return info
 
 
 # ---------------------------------------------------------------- hypr-layout
@@ -288,17 +335,44 @@ def run_hypr_layout(args, label, workspace=None, quiet=False):
     return r
 
 
+
+
+# ---------------------------------------------------------------- options
+
+def read_options():
+    try:
+        with open(OPTIONS_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+        return {k: bool(saved.get(k)) for k in OPTIONS}
+    except (OSError, ValueError, AttributeError):
+        return {k: False for k in OPTIONS}
+
+
+def remember_options(opts):
+    with contextlib.suppress(OSError):
+        os.makedirs(STATE, exist_ok=True)
+        with open(OPTIONS_FILE, "w", encoding="utf-8") as f:
+            json.dump(opts, f)
+
+
+def extras_dir(name):
+    return os.path.join(DATA, name + ".d")
+
+
 # ---------------------------------------------------------------- commands
 
-def session_apps(name):
-    """Distinct apps of a session, in saved order: [{desktop, class}]."""
+def load_session(name):
     try:
         with open(session_path(name), encoding="utf-8") as f:
-            entries = json.load(f).get("entries", [])
+            return json.load(f)
     except (OSError, ValueError):
-        return []
+        return None
+
+
+def session_apps(session):
+    """Distinct apps of a session, in saved order: [{desktop, class}]."""
     seen, apps = set(), []
-    for e in entries:
+    for e in (session or {}).get("entries", []):
         key = e.get("desktop") or e.get("class") or ""
         if key and key not in seen:
             seen.add(key)
@@ -313,56 +387,174 @@ def cmd_list(as_json=False):
         names = []
     names.sort(key=str.lower)
     if as_json:
-        print(json.dumps([{"name": n, "apps": session_apps(n)} for n in names], ensure_ascii=False))
+        out = []
+        for n in names:
+            s = load_session(n) or {}
+            out.append({"name": n, "apps": session_apps(s),
+                        "options": s.get("options") or {},
+                        "workspaces": sorted({int(e["workspace"]) for e in s.get("entries", [])
+                                              if str(e.get("workspace", "")).isdigit()})})
+        print(json.dumps({"sessions": out, "defaults": read_options()}, ensure_ascii=False))
         return
     for n in names:
         print(n)
 
 
-def cmd_save(name):
+def is_regular(ws):
+    return str(ws).isdigit() and int(ws) > 0 and int(ws) not in IGNORED
+
+
+def cmd_save(name, opts):
     ws = active_workspace()
-    log(f"save {name!r} from workspace {ws}")
+    scope_all = opts["all_workspaces"]
+    log(f"save {name!r} from {'all workspaces' if scope_all else f'workspace {ws}'} options {opts}")
+    if not scope_all and not is_regular(ws):
+        die(f"workspace {ws} is not one that can be saved")
     with tempfile.TemporaryDirectory() as tmp:
         snap = os.path.join(tmp, "snap.json")
         r = run_hypr_layout(["-f", snap, "save", "--floating"], "save",
-                            workspace=ws, quiet=True)
+                            workspace=None if scope_all else ws, quiet=True)
         if r.returncode != 0 or not os.path.exists(snap):
             die("hypr-layout could not save the layout")
         with open(snap, encoding="utf-8") as f:
             full = json.load(f)
-    entries = [e for e in full.get("entries", []) if str(e.get("workspace")) == str(ws)]
+    entries = [e for e in full.get("entries", [])
+               if is_regular(e.get("workspace")) and (scope_all or int(e["workspace"]) == ws)]
     if not entries:
-        die(f"workspace {ws} has no windows to save")
+        die("no windows to save")
+
     index = desktop_index()
-    entries = [strip_process_fields(e) for e in entries]
+    tmux_clients = tmux.client_sessions() if tmux.server_running() else {}
     for e in entries:
-        e["desktop"] = desktop_for(e.get("class"), index)
-        if e["desktop"]:
-            log(f"  {e['class']!r} -> {e['desktop']}")
+        did = desktop_for(e.get("class"), index)
+        e["desktop"] = did
+        if did:
+            launch = "cmd" if opts["launch_args"] else "desktop"
         else:
-            log(f"  {e['class']!r} -> no .desktop entry: it will not be relaunched")
+            launch = "cmd" if opts["no_desktop_apps"] else "none"
+        term = terminal_info(e.get("pid") or 0, tmux_clients)
+        if term:
+            t = {}
+            if opts["tmux"] and term.get("tmux_session"):
+                t["tmux_session"] = term["tmux_session"]
+            if launch == "cmd" and term.get("cwd"):
+                t["cwd"] = term["cwd"]
+            if t:
+                e["terminal"] = t
+        e["launch"] = launch
+        if launch != "cmd":
+            for k in PROCESS_FIELDS:
+                e.pop(k, None)
+        log(f"  ws{e['workspace']} {e['class']!r} -> {did or 'no .desktop entry'}, launch {launch}"
+            + (f", tmux {e['terminal']['tmux_session']!r}" if e.get("terminal", {}).get("tmux_session") else ""))
+
     session = {"format": FORMAT, "name": name, "saved_at": full.get("saved_at"),
-               "workspace": ws, "monitors": full.get("monitors"), "entries": entries}
+               "scope": "all" if scope_all else "workspace", "workspace": ws,
+               "options": opts, "monitors": full.get("monitors")}
+
+    # Firefox: its windows' tabs, from the profile's session store.
+    ff = [e for e in entries if firefox.is_firefox(e.get("class"))]
+    if opts["firefox_tabs"] and ff:
+        profile = firefox.running_profile({e.get("pid") for e in ff}) or firefox.default_profile()
+        try:
+            ff_clients = [{"address": e["address"], "title": e.get("title")} for e in ff]
+            print("progress firefox", flush=True)
+            state, source = firefox.read_matching(profile, ff_clients, log=log)
+            windows = state.get("windows") or []
+            pairs = firefox.match_windows(ff_clients, windows)
+            kept = []
+            for e in ff:
+                i = pairs.get(e["address"])
+                if i is None:
+                    continue
+                e["firefox_window"] = len(kept)
+                kept.append(windows[i])
+            session["firefox"] = {"profile": profile, "windows": kept}
+            log(f"  firefox: {len(kept)} of {len(windows)} windows from {source}, "
+                f"{sum(len(w.get('tabs') or []) for w in kept)} tabs")
+        except (OSError, ValueError, TypeError) as exc:
+            log(f"  firefox: could not read the session store: {exc}")
+            print(f"warning firefox tabs not saved: {exc}", flush=True)
+
+    for e in entries:
+        e.pop("pid", None)
+        e.pop("address", None)
+    session["entries"] = entries
+
+    # tmux: written next to the session, swapped in together with it.
+    staging = None
+    if opts["tmux"]:
+        keep = None if scope_all else {e["terminal"]["tmux_session"] for e in entries
+                                       if e.get("terminal", {}).get("tmux_session")}
+        # Sessions shown only on ignored workspaces stay out of an all-workspaces save.
+        shown = {}
+        for c in clients():
+            s = terminal_info(c.get("pid") or 0, tmux_clients).get("tmux_session")
+            if s:
+                shown.setdefault(s, set()).add(c["workspace"]["id"])
+        skip = {s for s, wss in shown.items() if wss and wss <= IGNORED}
+        if keep is None or keep:
+            os.makedirs(DATA, exist_ok=True)
+            staging = tempfile.mkdtemp(dir=DATA, prefix=".tmux.")
+            try:
+                saved = tmux.save(os.path.join(staging, "tmux"), keep, log,
+                                  final=os.path.join(extras_dir(name), "tmux"), skip_sessions=skip)
+                session["tmux"] = {"sessions": saved}
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                log(f"  tmux: {exc}")
+                print(f"warning tmux not saved: {exc}", flush=True)
+                shutil.rmtree(staging, ignore_errors=True)
+                staging = None
+
+    with sessions_locked():
+        if staging:
+            target = extras_dir(name)
+            if os.path.isdir(target):
+                shutil.rmtree(target)
+            os.replace(staging, target)
+        elif os.path.isdir(extras_dir(name)):
+            shutil.rmtree(extras_dir(name))
     write_session(name, session)
-    print(f"saved {len(entries)} windows from workspace {ws}")
+    remember_options(opts)
+    wss = sorted({int(e["workspace"]) for e in entries})
+    print(f"saved {len(entries)} windows from workspace{'s' if len(wss) > 1 else ''} "
+          f"{', '.join(map(str, wss))}")
 
 
-def launch(entry):
-    """Start one app; False when there is nothing it may be launched with."""
-    did = entry.get("desktop")
-    if not did:
-        # Any command line saved by 1.0.0-1.0.2 is ignored on purpose.
-        log(f"  cannot launch {entry['class']!r}: no .desktop entry")
-        return False
-    argv = ["uwsm-app", "--", "gtk-launch", did]
-    log(f"  launch {entry['class']!r}: {' '.join(shlex.quote(a) for a in argv)}")
+def popen(argv, cwd=None):
+    log(f"  run {' '.join(shlex.quote(a) for a in argv)}" + (f" in {cwd}" if cwd else ""))
     try:
-        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+        subprocess.Popen(argv, cwd=cwd if cwd and os.path.isdir(cwd) else HOME,
+                         start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as exc:
         log(f"  launch failed: {exc}")
         return False
     return True
+
+
+def launch(entry, tmux_ok):
+    """Start one app; False when there is nothing it may be launched with."""
+    mode = entry.get("launch") or ("desktop" if entry.get("desktop") else "none")
+    term = entry.get("terminal") or {}
+    cmd = entry.get("cmd") if mode == "cmd" else None
+    if term.get("tmux_session") and tmux_ok:
+        if cmd:
+            return popen(["uwsm-app", "--", *cmd], term.get("cwd") or entry.get("cwd"))
+        return popen(["uwsm-app", "--", "xdg-terminal-exec", "tmux", "new-session", "-A",
+                      "-s", term["tmux_session"]])
+    if cmd:
+        cwd = entry.get("cwd")
+        if term.get("cwd"):
+            # The shell's folder, not the one the terminal was told to start in.
+            cmd = [a for a in cmd if not a.startswith("--working-directory")]
+            cwd = term["cwd"]
+        return popen(["uwsm-app", "--", *cmd], cwd)
+    did = entry.get("desktop")
+    if not did:
+        log(f"  cannot launch {entry['class']!r}: no .desktop entry")
+        return False
+    return popen(["uwsm-app", "--", "gtk-launch", did])
 
 
 def wait_for_windows(before, need, total=0):
@@ -381,7 +573,7 @@ def wait_for_windows(before, need, total=0):
             names = ", ".join("%s@%s" % (c["class"], c["workspace"]["name"]) for c in new)
             log(f"  new windows: {names or '-'}")
             if total:
-                progress(0.05 + 0.75 * got / total, got, total)
+                progress(0.05 + 0.65 * got / total, got, total)
         if done and time.time() - stable_since >= SETTLE:
             return new
         if new and time.time() - stable_since >= QUIET:
@@ -393,65 +585,204 @@ def wait_for_windows(before, need, total=0):
         time.sleep(0.3)
 
 
-def cmd_restore(name):
-    path = session_path(name)
-    if not os.path.exists(path):
+def wait_new_window(before, cls, limit=10.0):
+    start = time.time()
+    while time.time() - start < limit:
+        for c in clients():
+            if c["address"] not in before and c["class"] == cls:
+                return c
+        time.sleep(0.2)
+    return None
+
+
+def open_firefox_windows(windows, desktop):
+    """Firefox is running: open each saved window with its tabs' addresses.
+    --new-tab goes to the most recently focused window, so every window is
+    waited for and focused before its other tabs follow."""
+    for w in windows:
+        urls = firefox.current_urls(w)
+        before = {c["address"] for c in clients()}
+        popen(["firefox", "--new-window", urls[0]])
+        c = wait_new_window(before, "firefox")
+        if not c:
+            log("  firefox: the new window did not show up")
+            continue
+        dispatch(f'hl.dsp.focus({{ window = "address:{c["address"]}" }})')
+        time.sleep(0.3)
+        for url in urls[1:]:
+            subprocess.run(["firefox", "--new-tab", url], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+
+def close_windows(workspaces):
+    """Ask every window on these workspaces to close; wait for them to go."""
+    doomed = [c for c in clients() if c["workspace"]["id"] in workspaces]
+    log(f"closing {len(doomed)} windows on workspaces {sorted(workspaces)}")
+    for c in doomed:
+        dispatch(f'hl.dsp.window.close({{ window = "address:{c["address"]}" }})')
+    start = time.time()
+    while time.time() - start < CLOSE_WAIT:
+        left = [c for c in clients() if c["workspace"]["id"] in workspaces]
+        if not left:
+            return []
+        time.sleep(0.3)
+    left = [c for c in clients() if c["workspace"]["id"] in workspaces]
+    log(f"  still open: {', '.join(c['class'] for c in left)}")
+    return left
+
+
+def shift_map(targets, busy):
+    """Saved workspace -> free workspace, for the busy ones, in order."""
+    used = {c["workspace"]["id"] for c in clients()} | set(targets) | IGNORED
+    mapping, n = {}, 1
+    for ws in sorted(busy):
+        while n in used:
+            n += 1
+        mapping[ws] = n
+        used.add(n)
+    return mapping
+
+
+def claim(entries, new):
+    """Pair each entry with a new window of its class: same title first."""
+    pool = {}
+    for c in new:
+        pool.setdefault(c["class"], []).append(c)
+    pairs = {}
+    for exact in (True, False):
+        for i, e in enumerate(entries):
+            if i in pairs:
+                continue
+            cands = pool.get(e["class"]) or []
+            if exact:
+                cands = [c for c in cands if (c.get("title") or "") == (e.get("title") or "")]
+            if not cands:
+                continue
+            cands.sort(key=lambda c: c["workspace"]["id"] != e["target"])   # already there first
+            c = cands[0]
+            pool[e["class"]].remove(c)
+            pairs[i] = c
+    return pairs
+
+
+def cmd_restore(name, on_conflict=None):
+    session = load_session(name)
+    if session is None:
         die(f"no session named {name!r}")
-    with open(path, encoding="utf-8") as f:
-        session = json.load(f)
-    if session.get("format") != FORMAT:
+    if session.get("format") not in FORMATS:
         die(f"{name!r} was saved by an older version (whole desktop); save it again")
     entries = session["entries"]
 
-    ws = active_workspace()
-    if windows_on(ws):
-        ws = first_empty_workspace()
-        log(f"current workspace is busy; using empty workspace {ws}")
-        dispatch(f'hl.dsp.focus({{ workspace = "{ws}" }})')
-        time.sleep(0.2)
-    log(f"restore {name!r} ({len(entries)} windows) on workspace {ws}")
+    if session.get("scope") == "all":
+        targets = sorted({int(e["workspace"]) for e in entries})
+        busy = [w for w in targets if w in IGNORED or windows_on(w)]
+        mapping = {}
+        if busy:
+            if on_conflict is None:
+                print(f"conflict {','.join(map(str, busy))}", flush=True)
+                sys.exit(3)
+            if on_conflict == "cancel":
+                print("cancelled", flush=True)
+                return
+            if on_conflict == "close":
+                closable = [w for w in busy if w not in IGNORED]
+                if len(closable) < len(busy):
+                    die("an ignored workspace is part of the session; use shift")
+                left = close_windows(set(closable))
+                if left:
+                    print(f"still-open {len(left)}", flush=True)
+            elif on_conflict == "shift":
+                mapping = shift_map(targets, busy)
+                log(f"shifted workspaces {mapping}")
+        for e in entries:
+            e["target"] = mapping.get(int(e["workspace"]), int(e["workspace"]))
+        first = min(e["target"] for e in entries)
+    else:
+        ws = active_workspace()
+        if not is_regular(ws) or windows_on(ws):
+            used = {c["workspace"]["id"] for c in clients()} | IGNORED
+            ws = 1
+            while ws in used:
+                ws += 1
+            log(f"current workspace is busy; using empty workspace {ws}")
+        for e in entries:
+            e["target"] = ws
+        first = ws
+    dispatch(f'hl.dsp.focus({{ workspace = "{first}" }})')
+    time.sleep(0.2)
+    log(f"restore {name!r} ({len(entries)} windows) on workspaces "
+        f"{sorted({e['target'] for e in entries})}")
     progress(0.02, 0, len(entries))
 
+    # tmux first, so that terminals can attach to their sessions.
+    tmux_ok = False
+    if session.get("tmux") and os.path.isdir(os.path.join(extras_dir(name), "tmux")):
+        try:
+            tmux.restore(os.path.join(extras_dir(name), "tmux"), log)
+            tmux_ok = True
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"  tmux: {exc}")
+    elif any(e.get("terminal", {}).get("tmux_session") for e in entries):
+        tmux_ok = tmux.server_running()
+
     before = {c["address"] for c in clients()}
-    # An app that allows one window (Disks, Sublime...) answers a second launch
-    # by activating the window it has, and Omarchy's focus_on_activate would
-    # pull the screen over to it. Hold that off while the apps start.
     focus_on_activate = get_option("misc:focus_on_activate")
     set_focus_on_activate(False)
     try:
-        launched = [e for e in entries if launch(e)]
-        # Wait only for what was started; an app that could not be launched
-        # would otherwise hold the restore until the QUIET timeout.
+        launched, ff_idx, ff_entries = [], [], []
+        ff_saved = (session.get("firefox") or {}).get("windows") or []
+        ff_idx = [i for i, e in enumerate(entries) if e.get("firefox_window") is not None
+                  and e["firefox_window"] < len(ff_saved)]
+        ff_entries = [entries[i] for i in ff_idx]
+        if ff_entries:
+            windows = [ff_saved[e["firefox_window"]] for e in ff_entries]
+            profile = session["firefox"].get("profile")
+            if not profile or not os.path.isdir(profile):
+                profile = firefox.default_profile()
+            if profile and not firefox.profile_in_use(profile):
+                firefox.write_restore(profile, windows, log)
+                log(f"  firefox: session store written to {profile}")
+                if launch(ff_entries[0] | {"launch": "desktop", "terminal": {}}, False) \
+                        or popen(["uwsm-app", "--", "firefox"]):
+                    launched += ff_entries
+            else:
+                log("  firefox is running: opening the windows from their addresses")
+                open_firefox_windows(windows, ff_entries[0].get("desktop"))
+                launched += ff_entries
+        for i, e in enumerate(entries):
+            if i in ff_idx:
+                continue
+            if launch(e, tmux_ok):
+                launched.append(e)
         need = Counter(e["class"] for e in launched)
         new = wait_for_windows(before, need, len(entries)) if launched else []
     finally:
         set_focus_on_activate(focus_on_activate)
 
-    # Claim the new windows each entry class needs; leave anything else alone.
-    pool = {}
-    for c in new:
-        pool.setdefault(c["class"], []).append(c)
-    kept, claimed, missing = [], [], []
-    for e in entries:
-        cands = pool.get(e["class"]) or []
-        cands.sort(key=lambda c: c["workspace"]["id"] != ws)   # already here first
-        if cands:
-            c = cands.pop(0)
-            claimed.append(c)
-            kept.append(dict(strip_process_fields(e), workspace=str(ws)))
-        else:
+    pairs = claim(entries, new)
+    if ff_idx:   # Firefox windows by the page they show, not by order
+        ff_new = [pairs.pop(i) for i in ff_idx if i in pairs]
+        by_title = firefox.match_windows(ff_new, [ff_saved[e["firefox_window"]] for e in ff_entries])
+        for c in ff_new:
+            j = by_title.get(c["address"])
+            if j is not None:
+                pairs[ff_idx[j]] = c
+    kept, missing = {}, []
+    for i, e in enumerate(entries):
+        c = pairs.get(i)
+        if not c:
             log(f"  missing: {e['class']!r} opened no new window")
             missing.append(e)
-    for c in claimed:
-        if c["workspace"]["id"] != ws:
-            dispatch(f'hl.dsp.window.move({{ workspace = "{ws}", follow = false, '
+            continue
+        if c["workspace"]["id"] != e["target"]:
+            dispatch(f'hl.dsp.window.move({{ workspace = "{e["target"]}", follow = false, '
                      f'window = "address:{c["address"]}" }})')
+        kept.setdefault(e["target"], []).append(layout_entry(e, e["target"]))
 
-    # A missing app that has a window on another workspace allows only one
-    # window (Disks...): tell the panel where it is, by its .desktop name.
+    # A missing app that has a window elsewhere allows only one window (Disks...).
     index = None
     for e in missing:
-        elsewhere = [c for c in clients() if c["class"] == e["class"] and c["workspace"]["id"] != ws]
+        elsewhere = [c for c in clients() if c["class"] == e["class"] and c["workspace"]["id"] != e["target"]]
         if elsewhere:
             if index is None:
                 index = desktop_index()
@@ -459,45 +790,70 @@ def cmd_restore(name):
             print(f"already-open {elsewhere[0]['workspace']['name']}\t{label}", flush=True)
 
     placed = 0
-    progress(0.85, len(kept), len(entries))
-    if kept:
+    progress(0.75, sum(map(len, kept.values())), len(entries))
+    for ws, plan_entries in sorted(kept.items()):
+        dispatch(f'hl.dsp.focus({{ workspace = "{ws}" }})')
+        time.sleep(0.15)
         with tempfile.TemporaryDirectory() as tmp:
             plan = os.path.join(tmp, "plan.json")
             with open(plan, "w", encoding="utf-8") as f:
                 json.dump({"saved_at": session.get("saved_at"), "monitors": session.get("monitors"),
-                           "entries": kept}, f)
-            r = run_hypr_layout(["-f", plan, "--no-progress", "restore", "--no-verify"], "arrange",
-                                workspace=ws)
+                           "entries": plan_entries}, f)
+            r = run_hypr_layout(["-f", plan, "--no-progress", "restore", "--no-verify"],
+                                f"arrange ws{ws}", workspace=ws)
         for line in (r.stdout + r.stderr).splitlines():
             if line.lstrip().startswith("ok "):
                 placed += 1
 
-    dispatch(f'hl.dsp.focus({{ workspace = "{ws}" }})')
-    progress(1.0, len(kept), len(entries))
-    print(f"{placed}/{len(entries)} windows placed on workspace {ws}", flush=True)
+    dispatch(f'hl.dsp.focus({{ workspace = "{first}" }})')
+    progress(1.0, sum(map(len, kept.values())), len(entries))
+    wss = sorted(kept) or [first]
+    print(f"{placed}/{len(entries)} windows placed on workspace{'s' if len(wss) > 1 else ''} "
+          f"{', '.join(map(str, wss))}", flush=True)
     if placed == 0:
         sys.exit(1)
 
 
 def cmd_delete(name):
-    with sessions_locked(), contextlib.suppress(FileNotFoundError):
-        os.remove(session_path(name))
+    with sessions_locked():
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(session_path(name))
+        if os.path.isdir(extras_dir(name)):
+            shutil.rmtree(extras_dir(name))
 
 
 def main():
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__.strip().split("\n\n")[0])
+        print(__doc__.strip())
         return
     cmd, rest = argv[0], argv[1:]
     if cmd == "list":
         return cmd_list(as_json=rest == ["--json"])
-    if cmd not in ("save", "restore", "delete") or len(rest) != 1:
+    if cmd not in ("save", "restore", "delete") or not rest:
         print(__doc__.strip().split("\n\n")[0], file=sys.stderr)
         sys.exit(1)
-    name = check_name(rest[0])
+    name, flags = check_name(rest[0]), rest[1:]
     try:
-        {"save": cmd_save, "restore": cmd_restore, "delete": cmd_delete}[cmd](name)
+        if cmd == "save":
+            opts = {k: False for k in OPTIONS}
+            for f in flags:
+                key = f.lstrip("-").replace("-", "_")
+                if key not in OPTIONS:
+                    die(f"unknown option {f}")
+                opts[key] = True
+            cmd_save(name, opts)
+        elif cmd == "restore":
+            on_conflict = None
+            if flags:
+                if len(flags) != 2 or flags[0] != "--on-conflict" or flags[1] not in ("close", "shift", "cancel"):
+                    die("restore takes only --on-conflict close|shift|cancel")
+                on_conflict = flags[1]
+            cmd_restore(name, on_conflict)
+        else:
+            if flags:
+                die("delete takes no options")
+            cmd_delete(name)
     finally:
         if cmd != "delete":
             keep_log(cmd, name)
